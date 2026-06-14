@@ -65,11 +65,14 @@ x-app-env: &app-env
   # provider needed. Residents still keyed by phone.
   DEFAULT_STAFF_AUTH_METHODS: '["emailPassword"]'
   IDENTIFICATION_USER_REQUIRED_FIELDS: '{"staff":["email"],"resident":["phone"]}'
-  # Address autocomplete for property creation. The BROWSER fetches
-  # ${ADDRESS_SERVICE_URL}/suggest, so this must be reachable from the user's
-  # browser: locally the published address-service port, on Coolify its own
-  # public subdomain (e.g. https://address.yourdomain.com).
-  ADDRESS_SERVICE_URL: "${ADDRESS_SERVICE_URL:-http://localhost:3001}"
+  # Address autocomplete for property creation. condo uses this URL from BOTH
+  # the browser (GET /suggest) AND its own backend (GET /search in createProperty),
+  # so it must resolve in both places to the same address-service. Locally we use
+  # host.docker.internal:3001 — it resolves inside containers (via host-gateway,
+  # below) and on the Docker Desktop host. On Coolify, set this to the
+  # address-service public subdomain (e.g. https://address.yourdomain.com), which
+  # both the browser and the condo backend can reach.
+  ADDRESS_SERVICE_URL: "${ADDRESS_SERVICE_URL:-http://host.docker.internal:3001}"
 
 # address-service: powers property address search/autocomplete. Same image as
 # condo (it contains this app too); separate DB; Google geocoding provider.
@@ -163,6 +166,10 @@ services:
       - "${WEB_PORT:-3000}:3000"
     volumes:
       - media:/app/__media
+    # Lets the condo backend reach the host-published address-service via
+    # host.docker.internal (see ADDRESS_SERVICE_URL).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:3000/server-health || exit 1"]
       interval: 15s
@@ -184,6 +191,8 @@ services:
         condition: service_completed_successfully
     volumes:
       - media:/app/__media
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 
   # --- address-service (property address autocomplete) ---------------------
   # One-shot migration for the address-service database (separate DB, same image).
