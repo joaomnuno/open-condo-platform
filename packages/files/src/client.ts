@@ -165,9 +165,11 @@ export async function upload ({ serverUrl, files, meta, attach }: UploadOptions)
             form.append('file', blob, filename)
         } else if (f && typeof f === 'object' && 'buffer' in f) {
             const { buffer, filename: fn } = f as { buffer: Buffer, filename?: string }
+            // Wrap in Uint8Array: a bare Node Buffer types as Buffer<ArrayBufferLike>,
+            // which TS 5.8's BlobPart (ArrayBufferView<ArrayBuffer>) rejects. Runtime-equivalent.
             const file = typeof File !== 'undefined'
-                ? new File([buffer], fn ?? filename, { type: 'application/octet-stream' })
-                : new Blob([buffer], { type: 'application/octet-stream' })
+                ? new File([new Uint8Array(buffer)], fn ?? filename, { type: 'application/octet-stream' })
+                : new Blob([new Uint8Array(buffer)], { type: 'application/octet-stream' })
             form.append('file', file as any, fn ?? filename)
         } else {
             throw new TypeError('Unsupported file type for append')

@@ -89,30 +89,29 @@ const tasks = () => [
     require('@condo/domains/subscription/tasks'),
 ]
 
+// Parse optional SBER/SBBOL cert configs once. The cert health checks return FAIL
+// (and make /server-health respond 500) when the cert is absent, so only register
+// a cert check when its certificate is actually configured. Keeps the redis +
+// postgres readiness check meaningful for the docker/Coolify healthcheck.
+const sberIdConfig = (conf['SBER_ID_CONFIG'] && JSON.parse(conf['SBER_ID_CONFIG'])) || {}
+const sbbolPfx = (conf['SBBOL_PFX'] && JSON.parse(conf['SBBOL_PFX'])) || {}
+const sbbolPfxExtended = (conf['SBBOL_PFX_EXTENDED'] && JSON.parse(conf['SBBOL_PFX_EXTENDED'])) || {}
+
 const checks = [
     getRedisHealthCheck(),
     getPostgresHealthCheck(),
-    getPfxCertificateHealthCheck({
+    ...(sberIdConfig.certificate ? [getPfxCertificateHealthCheck({
         certificateName: 'sber_id_client',
-        getPfxParams: () => {
-            const { certificate, passphrase } = conf['SBER_ID_CONFIG'] && JSON.parse(conf['SBER_ID_CONFIG']) || {}
-            return { pfx: certificate, passphrase }
-        },
-    }),
-    getPfxCertificateHealthCheck({
+        getPfxParams: () => ({ pfx: sberIdConfig.certificate, passphrase: sberIdConfig.passphrase }),
+    })] : []),
+    ...(sbbolPfx.certificate ? [getPfxCertificateHealthCheck({
         certificateName: 'sbbol_client',
-        getPfxParams: () => {
-            const SBBOL_PFX = conf['SBBOL_PFX'] && JSON.parse(conf['SBBOL_PFX']) || {}
-            return { pfx: SBBOL_PFX.certificate, passphrase: SBBOL_PFX.passphrase }
-        },
-    }),
-    getPfxCertificateHealthCheck({
+        getPfxParams: () => ({ pfx: sbbolPfx.certificate, passphrase: sbbolPfx.passphrase }),
+    })] : []),
+    ...(sbbolPfxExtended.certificate ? [getPfxCertificateHealthCheck({
         certificateName: 'sbbol_client_extended',
-        getPfxParams: () => {
-            const SBBOL_PFX_EXTENDED = conf['SBBOL_PFX_EXTENDED'] && JSON.parse(conf['SBBOL_PFX_EXTENDED']) || {}
-            return { pfx: SBBOL_PFX_EXTENDED.certificate, passphrase: SBBOL_PFX_EXTENDED.passphrase }
-        },
-    }),
+        getPfxParams: () => ({ pfx: sbbolPfxExtended.certificate, passphrase: sbbolPfxExtended.passphrase }),
+    })] : []),
 ]
 
 const lastApp = conf.DISABLE_NEXT_APP ? undefined : new NextApp({ dir: '.' })

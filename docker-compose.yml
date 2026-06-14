@@ -1,218 +1,224 @@
-version: '3.8'
-x-postgres-common:
-  &postgres-common
-  image: ${REGISTRY}postgres:16.8
-  user: postgres
+# Turnkey single-host deployment stack (Coolify-ready).
+#
+#   docker compose up -d --build
+#
+# brings up the WHOLE stack with no manual warmup / prepare step:
+#   postgres + redis  ->  migrate (one-shot, idempotent)  ->  web + worker
+#
+# All app config comes from environment variables (the app reads process.env
+# directly — no .env file is baked into the image). For local use, copy
+# .env.production.example to .env first. On Coolify, set the same variables in
+# the service's Environment Variables UI.
+#
+# The original upstream dev/test infra (postgres master/replica, valkey cluster,
+# NATS) lives in docker-compose.dev.yml and is NOT needed to deploy.
+# See docs/deploy-coolify.md.
+
+x-app: &app
+  # condo image, built once, reused by migrate/web/worker.
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      BUILD_APP: "@app/condo"
+  image: condo-app:latest
+  restart: unless-stopped
+
+# Separate, fast image for address-service (no Next/Storybook). Built from the
+# same Dockerfile with BUILD_APP override, so building it does NOT rebuild condo.
+x-address-app: &address-app
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      BUILD_APP: "@app/address-service"
+  image: address-service-app:latest
+  restart: unless-stopped
+
+x-app-env: &app-env
+  NODE_ENV: production
+  DATABASE_URL: "postgresql://condo:${POSTGRES_PASSWORD:-condo}@postgres:5432/condo"
+  REDIS_URL: "redis://redis:6379/0"
+  COOKIE_SECRET: "${COOKIE_SECRET:-change-me-dev-cookie-secret}"
+  SERVER_URL: "${SERVER_URL:-http://localhost:3000}"
+  PORT: "3000"
+  # Encryption of data-at-rest (EncryptedText fields / webhook secrets). Required
+  # at runtime. The secret must be STABLE — changing it makes existing encrypted
+  # data undecryptable. Use a 32+ char random alphanumeric value in production.
+  DATA_ENCRYPTION_CONFIG: '{"condo_1":{"algorithm":"aes-256-gcm","secret":"${DATA_ENCRYPTION_SECRET:-change-me-please-32char-min-data-encryption-key}","keyDeriver":"pbkdf2-sha512","compressor":"noop"}}'
+  DATA_ENCRYPTION_VERSION_ID: "condo_1"
+  # File storage: local disk (persisted on the `media` volume). Switch to S3 later.
+  FILE_FIELD_ADAPTER: local
+  FILE_SECRET: "${FILE_SECRET:-change-me-dev-file-secret}"
+  MEDIA_ROOT: /app/__media
+  MEDIA_URL: /media
+  # NATS messaging disabled for the MVP (no NATS container). Graceful no-op.
+  MESSAGING_CONFIG: '{"enabled":false}'
+  # Keep the app self-contained: no external captcha / feature-flag / email yet.
+  DISABLE_CAPTCHA: "true"
+  USE_LOCAL_FEATURE_FLAGS: "true"
+  NOTIFICATION__SEND_ALL_MESSAGES_TO_CONSOLE: "true"
+  AI_ENABLED: "false"
+  DEFAULT_LOCALE: "${DEFAULT_LOCALE:-en}"
+  WORKER_CONCURRENCY: "${WORKER_CONCURRENCY:-10}"
+  # Staff login by EMAIL + password (upstream default is phone+SMS). No SMS
+  # provider needed. Residents still keyed by phone.
+  DEFAULT_STAFF_AUTH_METHODS: '["emailPassword"]'
+  IDENTIFICATION_USER_REQUIRED_FIELDS: '{"staff":["email"],"resident":["phone"]}'
+  # Address autocomplete for property creation. The BROWSER fetches
+  # ${ADDRESS_SERVICE_URL}/suggest, so this must be reachable from the user's
+  # browser: locally the published address-service port, on Coolify its own
+  # public subdomain (e.g. https://address.yourdomain.com).
+  ADDRESS_SERVICE_URL: "${ADDRESS_SERVICE_URL:-http://localhost:3001}"
+
+# address-service: powers property address search/autocomplete. Same image as
+# condo (it contains this app too); separate DB; Google geocoding provider.
+x-address-env: &address-env
+  NODE_ENV: production
+  DATABASE_URL: "postgresql://condo:${POSTGRES_PASSWORD:-condo}@postgres:5432/address-service"
+  REDIS_URL: "redis://redis:6379/1"
+  COOKIE_SECRET: "${COOKIE_SECRET:-change-me-dev-cookie-secret}"
+  DATA_ENCRYPTION_CONFIG: '{"condo_1":{"algorithm":"aes-256-gcm","secret":"${DATA_ENCRYPTION_SECRET:-change-me-please-32char-min-data-encryption-key}","keyDeriver":"pbkdf2-sha512","compressor":"noop"}}'
+  DATA_ENCRYPTION_VERSION_ID: "condo_1"
+  FILE_FIELD_ADAPTER: local
+  FILE_SECRET: "${FILE_SECRET:-change-me-dev-file-secret}"
+  MEDIA_ROOT: /app/__media
+  PORT: "3001"
+  # Geocoding provider: OpenStreetMap Nominatim — free, no API key, global.
+  # (Google's legacy Places API was frozen 2025-03-01 and can't be enabled on new
+  # projects; Nominatim avoids that and any billing.)
+  PROVIDER: nominatim
+  # Nominatim requires an identifiable User-Agent (ideally your app name + a
+  # contact email). Public instance limit ~1 req/s; self-host + set NOMINATIM_URL
+  # for higher volume.
+  NOMINATIM_USER_AGENT: "${NOMINATIM_USER_AGENT:-condo-address-service}"
+  # Bias/limit results to a country (ISO code). Default Portugal; clear to go global.
+  NOMINATIM_COUNTRYCODES: "${NOMINATIM_COUNTRYCODES:-pt}"
+  DEFAULT_LOCALE: "${DEFAULT_LOCALE:-en}"
+  DISABLE_OIDC_AUTH: "true"
 
 services:
-  app:
-    image: app
-    profiles:
-      - app
-    build:
-      context: .
-      dockerfile: Dockerfile
-    user: app
-    volumes:
-      - ./apps/:/app/apps
-      - ./packages/:/app/packages
-      - ./bin/:/app/bin
-      - ./package.json:/app/package.json
-      - ./.env:/app/.env
-    networks:
-      - app-network
-
-  postgresdb:
-    image: ${REGISTRY}alpine
-    profiles: ['dbs']
-    depends_on:
-      - postgresdb-master
-      - postgresdb-replica
-    networks:
-      - app-network
-
-  postgresdb-master:
-    <<: *postgres-common
-    ports:
-      - "127.0.0.1:5432:5432"
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_DB: main
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_HOST_AUTH_METHOD: "scram-sha-256\nhost replication all 0.0.0.0/0 scram-sha-256"
-      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
-    command: |
-      postgres
-        -c max_connections=2000
-        -c wal_level=replica
-        -c synchronous_commit=on
-        -c statement_timeout=10s
-        -c shared_buffers=256MB
+      POSTGRES_USER: condo
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-condo}"
+      POSTGRES_DB: condo
+    # No aggressive statement_timeout here: the dev compose used 10s which kills
+    # schema migrations. Generous limits for a small single-host instance.
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
     volumes:
-      - ./docker-compose-postgresql-init-replication.sql:/docker-entrypoint-initdb.d/docker-compose-postgresql-init-replication.sql
-    networks:
-      - app-network
+      - pgdata:/var/lib/postgresql/data
+      # Creates the extra `address-service` database on first init (fresh volume).
+      - ./db-init.sql:/docker-entrypoint-initdb.d/db-init.sql:ro
     healthcheck:
-      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      test: ["CMD-SHELL", "pg_isready -U condo -d condo"]
       interval: 5s
       timeout: 5s
-      retries: 5
-
-  postgresdb-replica:
-    <<: *postgres-common
-    ports:
-      - "127.0.0.1:5433:5432"
-    environment:
-      PGUSER: replicator
-      PGPASSWORD: replicator_password
-    command: |
-      bash -c "
-      if [ ! -f /var/lib/postgresql/initialized ]; then
-        pg_basebackup --pgdata=/var/lib/postgresql/data -R --slot=replication_slot --host=postgresdb-master --port=5432
-        chmod -R 0700 /var/lib/postgresql/data
-        touch /var/lib/postgresql/initialized
-      fi
-      postgres -c max_connections=2000 -c statement_timeout=10s -c shared_buffers=256MB
-      "
-    networks:
-      - app-network
-    depends_on:
-      postgresdb-master:
-        condition: service_healthy
+      retries: 10
 
   redis:
-    image: ${REGISTRY}redis:6.2
-    ports:
-      - "127.0.0.1:6379:6379"
-    networks:
-      - app-network
-    command: ["redis-server", "--databases", "64"]
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--databases", "64"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
-  nats:
-    image: ${REGISTRY}nats:2.12-alpine
-    ports:
-      - "127.0.0.1:4222:4222"
-      - "127.0.0.1:8080:8080"
-      - "127.0.0.1:8222:8222"
+  # One-shot, idempotent schema migration. Runs to completion BEFORE web/worker
+  # start. knex tracks applied migrations, so re-running on every deploy is safe.
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["yarn", "workspace", "@app/condo", "migrate"]
     environment:
-      MESSAGING_CONFIG: ${MESSAGING_CONFIG}
-    networks:
-      - app-network
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    entrypoint: ["/nats-entrypoint.sh"]
-    command: ["-c", "/etc/nats/nats.conf"]
+      <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    <<: *app
+    command: ["yarn", "workspace", "@app/condo", "start"]
+    environment:
+      <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${WEB_PORT:-3000}:3000"
     volumes:
-      - ./nats.conf:/etc/nats/nats.conf:ro
-      - ./nats-entrypoint.sh:/nats-entrypoint.sh:ro
+      - media:/app/__media
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8222/healthz"]
-      interval: 10s
-      timeout: 5s
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/server-health || exit 1"]
+      interval: 15s
+      timeout: 10s
       retries: 5
+      start_period: 120s
 
-  valkey-cluster:
-    image: ${REGISTRY}alpine
-    profiles: ['dbs']
+  worker:
+    <<: *app
+    command: ["yarn", "workspace", "@app/condo", "worker"]
+    environment:
+      <<: *app-env
     depends_on:
-      - valkey-node-3
-      - valkey-node-2
-      - valkey-node-1
-      - valkey-cluster-creator
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - media:/app/__media
 
-  valkey-cluster-creator:
-    command:
-      - valkey-cli
-      - --cluster
-      - create
-      - localhost:7001
-      - localhost:7002
-      - localhost:7003
-      - --cluster-yes
-      - --cluster-replicas
-      - '0'
+  # --- address-service (property address autocomplete) ---------------------
+  # One-shot migration for the address-service database (separate DB, same image).
+  address-service-migrate:
+    <<: *address-app
+    restart: "no"
+    command: ["yarn", "workspace", "@app/address-service", "migrate"]
+    environment:
+      <<: *address-env
     depends_on:
-      valkey-node-1:
+      postgres:
         condition: service_healthy
-      valkey-node-2:
-        condition: service_healthy
-      valkey-node-3:
-        condition: service_healthy
-    image: ${REGISTRY}valkey/valkey:8.0.2
-    network_mode: host
-  valkey-node-1:
-    command:
-      - valkey-server
-      - /valkey/valkey.conf
-      - --port
-      - '7001'
-    healthcheck:
-      interval: 10s
-      retries: 3
-      test: [ "CMD", "valkey-cli", "-p", "7001", "-c", "ping" ]
-      timeout: 5s
-    image: ${REGISTRY}valkey/valkey:8.0.2
-    network_mode: host
-    configs:
-      - source: valkey.conf
-        target: /valkey/valkey.conf
-    ports:
-      - 7001:7000
-    volumes:
-      - valkey-data-1:/data
-  valkey-node-2:
-    command:
-      - valkey-server
-      - /valkey/valkey.conf
-      - --port
-      - '7002'
-    healthcheck:
-      interval: 10s
-      retries: 3
-      test: ["CMD", "valkey-cli", "-p", "7002", "-c", "ping"]
-      timeout: 5s
-    image: ${REGISTRY}valkey/valkey:8.0.2
-    network_mode: host
-    configs:
-      - source: valkey.conf
-        target: /valkey/valkey.conf
-    ports:
-      - 7002:7000
-    volumes:
-      - valkey-data-2:/data
-  valkey-node-3:
-    command:
-      - valkey-server
-      - /valkey/valkey.conf
-      - --port
-      - '7003'
-    healthcheck:
-      interval: 10s
-      retries: 3
-      test: ["CMD", "valkey-cli", "-p", "7003", "-c", "ping"]
-      timeout: 5s
-    image: ${REGISTRY}valkey/valkey:8.0.2
-    network_mode: host
-    configs:
-      - source: valkey.conf
-        target: /valkey/valkey.conf
-    ports:
-      - 7003:7000
-    volumes:
-      - valkey-data-3:/data
 
-networks:
-  app-network:
-    driver: bridge
+  address-service-web:
+    <<: *address-app
+    command: ["yarn", "workspace", "@app/address-service", "start"]
+    environment:
+      <<: *address-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      address-service-migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${ADDRESS_SERVICE_PORT:-3001}:3001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3001/server-health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
 volumes:
-  valkey-data-1: {}
-  valkey-data-2: {}
-  valkey-data-3: {}
-configs:
-  valkey.conf:
-    content: |
-      cluster-enabled yes
-      cluster-config-file nodes.conf
-      cluster-node-timeout 5000
-      appendonly yes
-
+  pgdata: {}
+  redisdata: {}
+  media: {}

@@ -3,15 +3,17 @@ const get = require('lodash/get')
 const conf = require('@open-condo/config')
 const { getLogger } = require('@open-condo/keystone/logging')
 
-const { DADATA_PROVIDER, GOOGLE_PROVIDER, PULLENTI_PROVIDER } = require('@address-service/domains/common/constants/providers')
+const { DADATA_PROVIDER, GOOGLE_PROVIDER, PULLENTI_PROVIDER, NOMINATIM_PROVIDER } = require('@address-service/domains/common/constants/providers')
 const {
     DadataSearchProvider,
     GoogleSearchProvider,
+    NominatimSearchProvider,
     PullentiSearchProvider,
 } = require('@address-service/domains/common/utils/services/search/providers')
 const {
     GoogleSuggestionProvider,
     DadataSuggestionProvider,
+    NominatimSuggestionProvider,
     PullentiSuggestionProvider,
 } = require('@address-service/domains/common/utils/services/suggest/providers')
 
@@ -42,6 +44,9 @@ function getSearchProvider (args) {
         case PULLENTI_PROVIDER:
             searchProvider = new PullentiSearchProvider(args)
             break
+        case NOMINATIM_PROVIDER:
+            searchProvider = new NominatimSearchProvider(args)
+            break
     }
 
     return searchProvider
@@ -66,6 +71,9 @@ function getSuggestionsProvider (args) {
             break
         case PULLENTI_PROVIDER:
             suggestionProvider = new PullentiSuggestionProvider(args)
+            break
+        case NOMINATIM_PROVIDER:
+            suggestionProvider = new NominatimSuggestionProvider(args)
             break
     }
 
